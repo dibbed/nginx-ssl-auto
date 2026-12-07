@@ -3,6 +3,7 @@ Tests for core functionality.
 """
 
 import subprocess
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,13 @@ from nginx_ssl_auto.core import (
     setup_ssl_certificate,
     check_ssl_expiry,
 )
+
+
+@pytest.fixture(autouse=True)
+def mock_configuration_directory_lock(monkeypatch):
+    # This unit module replaces system commands; real locking is covered in
+    # test_concurrency.py and does not require /etc/nginx on the test host.
+    monkeypatch.setattr("nginx_ssl_auto.core._configuration_lock", lambda _: nullcontext())
 
 
 class TestConfig:

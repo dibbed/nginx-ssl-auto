@@ -346,3 +346,11 @@ Setup and removal snapshot the target Nginx files before changes, restore the pr
 Run tests: `python -m pip install -e '.[dev]'`, then `python -m pytest -ra`.
 
 [Start here: use cases, examples and limitations](docs/START_HERE.md)
+
+## Concurrent changes and rollback
+
+Transactions coordinate cooperating processes with an exclusive Linux directory lock, and threads with an in-process lock. Busy operations fail closed. Arbitrary external editors and different configuration directories are not coordinated by this lock. The integration runner starts a private, unprivileged Nginx instance, checks real HTTP responses, reloads and rollback after invalid configuration and a failed reload command.
+
+Run `python scripts/verify_nginx_live.py --nginx /usr/sbin/nginx` on Linux with dependencies installed. No system configuration or production certificates are modified by this test. ACME issuance and systemd service operations need separate validation.
+
+See [local integration evidence](docs/VALIDATION_20261207.md).

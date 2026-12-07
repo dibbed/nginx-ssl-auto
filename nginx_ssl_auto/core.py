@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import tempfile
 import stat
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict
 
@@ -48,6 +50,31 @@ class Config:
 
     # Timeout settings
     PORT_TEST_TIMEOUT = int(os.getenv("PORT_TEST_TIMEOUT", "10"))
+
+
+_LOCAL_CONFIG_LOCK = threading.Lock()
+
+
+@contextmanager
+def _configuration_lock(directory):
+    # All cooperating writers of a sites-available directory share the same
+    # directory-inode lock, even when invoked by different Unix users.
+    if not _LOCAL_CONFIG_LOCK.acquire(blocking=False):
+        raise RuntimeError("Another Nginx configuration operation is active")
+    fd = None
+    try:
+        if os.name == "posix":
+            import fcntl
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("Another Nginx configuration operation is active") from exc
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+        _LOCAL_CONFIG_LOCK.release()
 
 
 class SSLCertificateManager:
@@ -174,6 +201,13 @@ class SSLCertificateManager:
                 self._sudo("rm", "-f", "--", remote_path)
 
     def _transaction(self, steps):
+        try:
+            with _configuration_lock(os.path.dirname(self.conf_file)):
+                return self._locked_transaction(steps)
+        except (OSError, RuntimeError) as exc:
+            return {"mode": False, "error": f"Cannot acquire configuration transaction: {exc}"}
+
+    def _locked_transaction(self, steps):
         try:
             self._snapshot()
         except Exception as exc:
