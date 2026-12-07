@@ -2,6 +2,11 @@
 
 # Nginx SSL Auto 🚀
 
+[![CI](https://github.com/dibbed/nginx-ssl-auto/actions/workflows/ci.yml/badge.svg)](https://github.com/dibbed/nginx-ssl-auto/actions/workflows/ci.yml)
+
+Validate and stage Nginx reverse-proxy configuration before activation; restore saved configuration on failure. Live Certbot issuance is not covered by offline tests.
+
+
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Maintenance](https://img.shields.io/badge/Maintained%3F-yes-green.svg)](https://github.com/dibbed/nginx-ssl-auto/graphs/commit-activity)
@@ -339,3 +344,5 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 Setup and removal snapshot the target Nginx files before changes, restore the previous files on failure, and validate before reloading. A failed rollback retains recovery files and reports their location. This does not roll back external Certbot issuance/deletion or concurrent changes by other operators; run changes serially and keep an independent backup. Automated tests use temporary files and mocked privileged commands; they do not issue live certificates.
 
 Run tests: `python -m pip install -e '.[dev]'`, then `python -m pytest -ra`.
+
+[Start here: use cases, examples and limitations](docs/START_HERE.md)
