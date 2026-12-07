@@ -155,13 +155,12 @@ def main(argv: Optional[list] = None) -> int:
         argv = sys.argv[1:]
 
     parser = create_parser()
-    args = parser.parse_args(argv)
-
-    if not args.command:
-        parser.print_help()
-        return 1
-
     try:
+        args = parser.parse_args(argv)
+        if not args.command:
+            parser.print_help()
+            return 1
+
         if args.command == "setup":
             return setup_command(args)
         elif args.command == "remove":

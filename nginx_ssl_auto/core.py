@@ -9,7 +9,9 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import datetime
+import tempfile
+import stat
+from datetime import datetime, timezone
 from typing import Any, Dict
 
 from dotenv import load_dotenv
@@ -60,14 +62,16 @@ class SSLCertificateManager:
             forward_port: The port to forward traffic to
         """
         self.domain_name = domain_name
+        self._backup_dir = None
+        self._original_paths = {}
         self.forward_port = forward_port
         self.conf_file = f"{Config.NGINX_SITES_AVAILABLE}/{domain_name}.conf"
         self.symlink = f"{Config.NGINX_SITES_ENABLED}/{domain_name}.conf"
 
     def _install_tool(self, tool_name: str, install_command: str) -> None:
         """Install a required tool using package manager."""
-        subprocess.run([Config.SUDO_COMMAND, Config.APT_GET_COMMAND, "update"])
-        subprocess.run([Config.SUDO_COMMAND] + install_command.split())
+        subprocess.run([Config.SUDO_COMMAND, Config.APT_GET_COMMAND, "update"], check=True)
+        subprocess.run([Config.SUDO_COMMAND] + install_command.split(), check=True)
 
     def _check_tools(self) -> Dict[str, Any]:
         """Check if required tools are installed."""
@@ -77,7 +81,10 @@ class SSLCertificateManager:
         }
         for tool, name in required_tools.items():
             if not shutil.which(tool):
-                self._install_tool(name, f"{Config.APT_GET_COMMAND} install -y {tool}")
+                try:
+                    self._install_tool(name, f"{Config.APT_GET_COMMAND} install -y {tool}")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    return {"mode": False, "error": f"Unable to install {name}: {exc}"}
                 return {
                     "mode": False,
                     "error": f"{name} is not installed on your system. Please install it and try again.",
@@ -86,25 +93,106 @@ class SSLCertificateManager:
 
     def _validate_domain_name(self, domain: str) -> Dict[str, Any]:
         """Validate domain name format."""
-        # More strict regex that prevents invalid patterns
-        if not re.match(
-            r"^(?!-)[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}$", domain
-        ) or re.search(r"-\.|\.-|-$", domain):
-            return {
-                "mode": False,
-                "error": "Invalid domain name. Please enter in the format 'example.com'.",
-            }
+        valid = isinstance(domain, str) and len(domain) <= 253 and re.fullmatch(
+            r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}", domain
+        )
+        if not valid:
+            return {"mode": False, "error": "Invalid domain name. Please enter in the format 'example.com'."}
         return {"mode": True}
 
+    def _sudo(self, *args):
+        subprocess.run([Config.SUDO_COMMAND, *args], check=True)
+
+    def _snapshot(self):
+        """Capture regular files and symlinks before the first mutation."""
+        self._backup_dir = tempfile.mkdtemp(prefix="nginx-ssl-auto-")
+        self._original_paths = {}
+        try:
+            for index, target in enumerate((self.conf_file, self.symlink)):
+                try:
+                    mode = os.lstat(target).st_mode
+                except FileNotFoundError:
+                    self._original_paths[target] = None
+                    continue
+                if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                    raise ValueError(f"Refusing non-file configuration path: {target}")
+                saved = os.path.join(self._backup_dir, str(index))
+                self._sudo("cp", "-a", "--", target, saved)
+                self._original_paths[target] = saved
+        except BaseException:
+            self._discard_snapshot()
+            raise
+
+    def _discard_snapshot(self):
+        if self._backup_dir:
+            shutil.rmtree(self._backup_dir)
+        self._backup_dir = None
+        self._original_paths = {}
+
     def _rollback(self) -> None:
-        """Rollback changes in case of error."""
-        if os.path.isfile(self.conf_file):
-            subprocess.run([Config.SUDO_COMMAND, "rm", self.conf_file])
-        if os.path.islink(self.symlink):
-            subprocess.run([Config.SUDO_COMMAND, "rm", self.symlink])
-        subprocess.run(
-            [Config.SUDO_COMMAND, Config.SYSTEMCTL_COMMAND, "restart", "nginx"]
-        )
+        """Restore the pre-operation state, never blindly delete existing files."""
+        if self._backup_dir is None:
+            return
+        errors = []
+        for target, saved in self._original_paths.items():
+            try:
+                self._sudo("rm", "-f", "--", target)
+                if saved is not None:
+                    self._sudo("cp", "-a", "--", saved, target)
+            except Exception as exc:
+                errors.append(str(exc))
+        if not errors:
+            try:
+                self._sudo("nginx", "-t")
+                self._sudo(Config.SYSTEMCTL_COMMAND, "reload", "nginx")
+            except Exception as exc:
+                errors.append(str(exc))
+        if errors:
+            raise RuntimeError(f"Rollback incomplete; recovery files retained at {self._backup_dir}: {errors}")
+        self._discard_snapshot()
+
+    def _write_config(self, content):
+        # Unique staging files avoid the old shared temp_nginx.conf race.
+        fd, local_path = tempfile.mkstemp(prefix="nginx-ssl-auto-", suffix=".conf")
+        remote_path = None
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            candidate = subprocess.check_output(
+                [Config.SUDO_COMMAND, "mktemp", self.conf_file + ".tmp.XXXXXXXX"],
+                text=True,
+            ).strip()
+            if not candidate.startswith(self.conf_file + ".tmp.") or os.path.dirname(candidate) != os.path.dirname(self.conf_file):
+                raise RuntimeError("Unexpected Nginx staging path")
+            remote_path = candidate
+            self._sudo("install", "-m", "0644", "--", local_path, remote_path)
+            self._sudo("mv", "-T", "--", remote_path, self.conf_file)
+            remote_path = None
+        finally:
+            os.unlink(local_path)
+            if remote_path:
+                self._sudo("rm", "-f", "--", remote_path)
+
+    def _transaction(self, steps):
+        try:
+            self._snapshot()
+        except Exception as exc:
+            return {"mode": False, "error": f"Cannot snapshot Nginx configuration: {exc}"}
+        try:
+            for step in steps:
+                result = step()
+                if not result["mode"]:
+                    raise RuntimeError(result["error"])
+        except BaseException as exc:
+            try:
+                self._rollback()
+            except Exception as recovery_error:
+                return {"mode": False, "error": f"{exc}; {recovery_error}"}
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            return {"mode": False, "error": str(exc)}
+        self._discard_snapshot()
+        return {"mode": True}
 
     def _create_initial_nginx_conf(self) -> Dict[str, Any]:
         """Create initial Nginx configuration without SSL."""
@@ -125,29 +213,12 @@ class SSLCertificateManager:
 	}}
 	"""
         try:
-            with open("temp_nginx.conf", "w") as f:
-                f.write(config_content)
-            subprocess.run(
-                [Config.SUDO_COMMAND, "mv", "temp_nginx.conf", self.conf_file],
-                check=True,
-            )
-            if os.path.islink(self.symlink):
-                subprocess.run([Config.SUDO_COMMAND, "rm", self.symlink], check=True)
-            subprocess.run(
-                [Config.SUDO_COMMAND, "ln", "-sfn", self.conf_file, self.symlink],
-                check=True,
-            )
-            subprocess.run([Config.SUDO_COMMAND, "nginx", "-t"], check=True)
-            subprocess.run(
-                [Config.SUDO_COMMAND, Config.SYSTEMCTL_COMMAND, "restart", "nginx"],
-                check=True,
-            )
-        except subprocess.CalledProcessError:
-            self._rollback()
-            return {
-                "mode": False,
-                "error": "Error creating initial Nginx configuration or restarting it.",
-            }
+            self._write_config(config_content)
+            self._sudo("ln", "-sfnT", "--", self.conf_file, self.symlink)
+            self._sudo("nginx", "-t")
+            self._sudo(Config.SYSTEMCTL_COMMAND, "reload", "nginx")
+        except Exception as exc:
+            return {"mode": False, "error": f"Error creating initial Nginx configuration: {exc}"}
         return {"mode": True}
 
     def _obtain_ssl_certificate(self) -> Dict[str, Any]:
@@ -179,8 +250,7 @@ class SSLCertificateManager:
                 ],
                 check=True,
             )
-        except subprocess.CalledProcessError:
-            self._rollback()
+        except (subprocess.SubprocessError, OSError):
             return {"mode": False, "error": "Error obtaining SSL certificate."}
         return {"mode": True}
 
@@ -190,7 +260,12 @@ class SSLCertificateManager:
 		listen {Config.DEFAULT_HTTP_PORT};
 		listen [::]:{Config.DEFAULT_HTTP_PORT};
 		server_name {self.domain_name};
-		{"return 301 https://$host$request_uri;" if ssl_redirect else ""}
+		location /.well-known/acme-challenge/ {{
+            root {Config.LETSENCRYPT_WEBROOT};
+        }}
+        location / {{
+            {"return 301 https://$host$request_uri;" if ssl_redirect else f"proxy_pass http://127.0.0.1:{self.forward_port};"}
+        }}
 	}}
 	server {{
 		listen {Config.DEFAULT_HTTPS_PORT} ssl;
@@ -211,22 +286,11 @@ class SSLCertificateManager:
 	}}
 	"""
         try:
-            with open("temp_nginx.conf", "w") as f:
-                f.write(config_content)
-            subprocess.run(
-                [Config.SUDO_COMMAND, "mv", "temp_nginx.conf", self.conf_file],
-                check=True,
-            )
-            subprocess.run([Config.SUDO_COMMAND, "nginx", "-t"], check=True)
-            subprocess.run(
-                [Config.SUDO_COMMAND, Config.SYSTEMCTL_COMMAND, "restart", "nginx"],
-                check=True,
-            )
-        except Exception:
-            return {
-                "mode": False,
-                "error": "Error creating final Nginx configuration with SSL or restarting it.",
-            }
+            self._write_config(config_content)
+            self._sudo("nginx", "-t")
+            self._sudo(Config.SYSTEMCTL_COMMAND, "reload", "nginx")
+        except Exception as exc:
+            return {"mode": False, "error": f"Error creating final Nginx configuration: {exc}"}
         return {"mode": True}
 
     def _test_port_forward(self) -> Dict[str, Any]:
@@ -251,7 +315,7 @@ class SSLCertificateManager:
                     "mode": False,
                     "error": f"Port {self.forward_port} is not responding correctly.",
                 }
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        except (subprocess.SubprocessError, OSError):
             return {
                 "mode": False,
                 "error": f"Port {self.forward_port} is not accessible or has timed out.",
@@ -271,31 +335,25 @@ class SSLCertificateManager:
         Returns:
             Dictionary with success status and error message if applicable
         """
-        # Execute overall process
-        for step in [
-            self._check_tools,
-            lambda: self._validate_domain_name(self.domain_name),
-        ]:
-            result = step()
-            if not result["mode"]:
-                return result
+        result = self._validate_domain_name(self.domain_name)
+        if not result["mode"]:
+            return result
+        if type(self.forward_port) is not int or not 1 <= self.forward_port <= 65535:
+            return {"mode": False, "error": "Invalid forward port (expected 1–65535)."}
+        result = self._check_tools()
+        if not result["mode"]:
+            return result
 
         if test_port:
             result = self._test_port_forward()
             if not result["mode"]:
                 return result
 
-        # Continue with main steps
-        for step in [
+        return self._transaction([
             self._create_initial_nginx_conf,
             self._obtain_ssl_certificate,
             lambda: self._create_final_nginx_conf(ssl_redirect),
-        ]:
-            result = step()
-            if not result["mode"]:
-                return result
-
-        return {"mode": True}
+        ])
 
     def remove_ssl_certificate(self) -> Dict[str, Any]:
         """
@@ -305,55 +363,30 @@ class SSLCertificateManager:
             Dictionary with success status and message
         """
 
-        def delete_ssl_certificate() -> Dict[str, Any]:
-            """Delete SSL certificate using Certbot."""
+        result = self._validate_domain_name(self.domain_name)
+        if not result["mode"]:
+            return result
+
+        def delete_nginx_config():
             try:
-                subprocess.run(
-                    [
-                        Config.SUDO_COMMAND,
-                        "certbot",
-                        "delete",
-                        "--cert-name",
-                        self.domain_name,
-                        "-n",
-                    ],
-                    check=True,
-                )
-            except subprocess.CalledProcessError:
-                return {
-                    "mode": False,
-                    "error": f"Error deleting SSL certificate for domain {self.domain_name}.",
-                }
+                for target in (self.symlink, self.conf_file):
+                    self._sudo("rm", "-f", "--", target)
+                self._sudo("nginx", "-t")
+                self._sudo(Config.SYSTEMCTL_COMMAND, "reload", "nginx")
+            except (subprocess.SubprocessError, OSError) as exc:
+                return {"mode": False, "error": f"Error deleting Nginx configuration: {exc}"}
             return {"mode": True}
 
-        def delete_nginx_config() -> Dict[str, Any]:
-            """Delete Nginx configuration files."""
+        def delete_ssl_certificate():
             try:
-                if os.path.isfile(self.conf_file):
-                    subprocess.run(
-                        [Config.SUDO_COMMAND, "rm", self.conf_file], check=True
-                    )
-                if os.path.islink(self.symlink):
-                    subprocess.run(
-                        [Config.SUDO_COMMAND, "rm", self.symlink], check=True
-                    )
-                subprocess.run([Config.SUDO_COMMAND, "nginx", "-t"], check=True)
-                subprocess.run(
-                    [Config.SUDO_COMMAND, Config.SYSTEMCTL_COMMAND, "restart", "nginx"],
-                    check=True,
-                )
-            except subprocess.CalledProcessError:
-                return {
-                    "mode": False,
-                    "error": f"Error deleting Nginx configuration for domain {self.domain_name} or restarting.",
-                }
+                self._sudo("certbot", "delete", "--cert-name", self.domain_name, "-n")
+            except (subprocess.SubprocessError, OSError) as exc:
+                return {"mode": False, "error": f"Error deleting SSL certificate: {exc}"}
             return {"mode": True}
 
-        # Execute removal steps
-        for step in [delete_nginx_config, delete_ssl_certificate]:
-            result = step()
-            if not result["mode"]:
-                return result
+        result = self._transaction([delete_nginx_config, delete_ssl_certificate])
+        if not result["mode"]:
+            return result
 
         return {
             "mode": True,
@@ -412,6 +445,8 @@ def check_ssl_expiry(domain_name: str) -> Dict[str, Any]:
             - is_active (bool, optional): True if the certificate is still valid, False if it has expired
             - error (str, optional): Error message in case of failure
     """
+    if not SSLCertificateManager(domain_name, 80)._validate_domain_name(domain_name)["mode"]:
+        return {"success": False, "error": "Invalid domain name."}
     cert_path = f"/etc/letsencrypt/live/{domain_name}/fullchain.pem"
 
     try:
@@ -422,11 +457,11 @@ def check_ssl_expiry(domain_name: str) -> Dict[str, Any]:
         ).decode("utf-8")
 
         # Extract the expiration date from the output
-        expiry_date_str = result.split("=")[1].strip()
+        expiry_date_str = result.split("=", 1)[1].strip() if "=" in result else ""
         expiry_date = datetime.strptime(expiry_date_str, "%b %d %H:%M:%S %Y GMT")
 
         # Compare with the current date
-        current_date = datetime.utcnow()
+        current_date = datetime.now(timezone.utc).replace(tzinfo=None)
         is_active = expiry_date >= current_date
 
         return {"success": True, "is_active": is_active}

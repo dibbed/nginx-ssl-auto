@@ -333,3 +333,9 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 </div>
 
 ⭐ If this project helped you, please give it a star!
+
+## Configuration recovery
+
+Setup and removal snapshot the target Nginx files before changes, restore the previous files on failure, and validate before reloading. A failed rollback retains recovery files and reports their location. This does not roll back external Certbot issuance/deletion or concurrent changes by other operators; run changes serially and keep an independent backup. Automated tests use temporary files and mocked privileged commands; they do not issue live certificates.
+
+Run tests: `python -m pip install -e '.[dev]'`, then `python -m pytest -ra`.

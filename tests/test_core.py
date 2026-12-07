@@ -3,6 +3,7 @@ Tests for core functionality.
 """
 
 import subprocess
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -118,10 +119,10 @@ class TestSSLCertificateManager:
         manager._rollback()
         
         # Should call subprocess.run multiple times
-        assert mock_run.call_count >= 1
+        assert mock_run.call_count == 0  # no snapshot means no mutation
 
     @patch("subprocess.run")
-    @patch("builtins.open", create=True)
+    @patch.object(SSLCertificateManager, "_write_config")
     def test_create_initial_nginx_conf_success(self, mock_open, mock_run):
         """Test successful initial nginx config creation."""
         mock_run.return_value = MagicMock()
@@ -132,12 +133,13 @@ class TestSSLCertificateManager:
         result = manager._create_initial_nginx_conf()
         
         assert result["mode"] is True
-        mock_file.write.assert_called_once()
+        mock_open.assert_called_once()
 
     @patch("subprocess.run")
-    def test_create_initial_nginx_conf_failure(self, mock_run):
+    @patch.object(SSLCertificateManager, "_write_config")
+    def test_create_initial_nginx_conf_failure(self, mock_write, mock_run):
         """Test failed initial nginx config creation."""
-        mock_run.side_effect = Exception("Test error")
+        mock_run.side_effect = subprocess.CalledProcessError(1, "test")
         
         manager = SSLCertificateManager("example.com", 3000)
         result = manager._create_initial_nginx_conf()
@@ -158,7 +160,7 @@ class TestSSLCertificateManager:
     @patch("subprocess.run")
     def test_obtain_ssl_certificate_failure(self, mock_run):
         """Test failed SSL certificate obtention."""
-        mock_run.side_effect = Exception("Test error")
+        mock_run.side_effect = subprocess.CalledProcessError(1, "test")
         
         manager = SSLCertificateManager("example.com", 3000)
         result = manager._obtain_ssl_certificate()
@@ -167,7 +169,7 @@ class TestSSLCertificateManager:
         assert "Error obtaining SSL certificate" in result["error"]
 
     @patch("subprocess.run")
-    @patch("builtins.open", create=True)
+    @patch.object(SSLCertificateManager, "_write_config")
     def test_create_final_nginx_conf_success(self, mock_open, mock_run):
         """Test successful final nginx config creation."""
         mock_run.return_value = MagicMock()
@@ -178,13 +180,13 @@ class TestSSLCertificateManager:
         result = manager._create_final_nginx_conf(ssl_redirect=True)
         
         assert result["mode"] is True
-        mock_file.write.assert_called_once()
+        mock_open.assert_called_once()
 
     @patch("subprocess.run")
-    @patch("builtins.open", create=True)
+    @patch.object(SSLCertificateManager, "_write_config")
     def test_create_final_nginx_conf_failure(self, mock_open, mock_run):
         """Test failed final nginx config creation."""
-        mock_run.side_effect = Exception("Test error")
+        mock_run.side_effect = subprocess.CalledProcessError(1, "test")
         mock_file = MagicMock()
         mock_open.return_value.__enter__.return_value = mock_file
         
@@ -218,7 +220,7 @@ class TestSSLCertificateManager:
     @patch("subprocess.check_output")
     def test_test_port_forward_timeout(self, mock_check_output):
         """Test port forward test timeout."""
-        mock_check_output.side_effect = Exception("Timeout")
+        mock_check_output.side_effect = subprocess.TimeoutExpired("curl", 10)
         
         manager = SSLCertificateManager("example.com", 3000)
         result = manager._test_port_forward()
@@ -299,7 +301,7 @@ class TestSSLCertificateManager:
     @patch("subprocess.run")
     def test_remove_ssl_certificate_nginx_failure(self, mock_run):
         """Test SSL certificate removal with nginx failure."""
-        mock_run.side_effect = Exception("Nginx error")
+        mock_run.side_effect = subprocess.CalledProcessError(1, "nginx")
         
         manager = SSLCertificateManager("example.com", 3000)
         result = manager.remove_ssl_certificate()
@@ -311,7 +313,7 @@ class TestSSLCertificateManager:
     def test_remove_ssl_certificate_certbot_failure(self, mock_run):
         """Test SSL certificate removal with certbot failure."""
         # First call succeeds (nginx), second call fails (certbot)
-        mock_run.side_effect = [MagicMock(), Exception("Certbot error")]
+        mock_run.side_effect = lambda cmd, **kw: (_ for _ in ()).throw(subprocess.CalledProcessError(1, cmd)) if "certbot" in cmd else MagicMock()
         
         manager = SSLCertificateManager("example.com", 3000)
         result = manager.remove_ssl_certificate()
@@ -356,7 +358,7 @@ class TestFunctions:
     @patch("subprocess.check_output")
     def test_check_ssl_expiry_success_active(self, mock_check_output):
         """Test successful SSL expiry check with active certificate."""
-        mock_check_output.return_value = b"notAfter=Dec 31 23:59:59 2024 GMT"
+        mock_check_output.return_value = ("notAfter=" + (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%b %d %H:%M:%S %Y GMT")).encode()
         
         result = check_ssl_expiry("example.com")
         
